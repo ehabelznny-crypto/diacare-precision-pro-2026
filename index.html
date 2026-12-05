@@ -280,10 +280,9 @@ header.bg-emerald-800{background:linear-gradient(135deg,#065f46 0%,#064e3b 100%)
 <script type="module">
 'use strict'; 
 import { createVault, idbMetaStore, checkPassphrase } from './vault.js';
-import { summarize, safetyFlags, eA1c, weightChange, a1cDiscordance, hypoEpisodes, unionById } from './core/metabolic.js'; 
+import { summarize, safetyFlags, eA1c, weightChange, a1cDiscordance, hypoEpisodes, unionById, weightProgress, directTier, buildReportModel } from './core/metabolic.js';
 const VERSION = '18.0.0';
 const BUILD = '2026.12-REMISSION';
-
 if (!globalThis.crypto?.subtle) {
   document.body.innerHTML = '<div style="padding:2rem;font-family:sans-serif;text-align:center;direction:rtl;color:#991b1b"><h1>⚠️ DiaCare requires HTTPS or localhost</h1></div>';
   throw new Error('Insecure context');
@@ -2376,6 +2375,147 @@ App.mergeBackup = function () {
     el.setAttribute('autocapitalize', 'off'); el.setAttribute('autocorrect', 'off'); el.setAttribute('spellcheck', 'false');
   });
 }  
+// ═══ PHASE 5 — تقرير الطبيب · خارطة الهدأة · سلامة النسخ والجاهزية · إتاحة الوصول · حاسبة الجرعة بإذن ═══
+const P5 = {
+  prefs() { try { return JSON.parse(localStorage.getItem('diacare-a11y') || '{}'); } catch { return {}; } },
+  applyPrefs() { const p = this.prefs(); document.documentElement.style.fontSize = (16 * (p.scale || 1)) + 'px'; document.body.classList.toggle('hc', !!p.hc); },
+  setPref(k, v) { const p = this.prefs(); p[k] = v; try { localStorage.setItem('diacare-a11y', JSON.stringify(p)); } catch {} this.applyPrefs(); },
+  async toggleDose(on) {
+    if (on && !confirm('حاسبة الجرعة أداة استرشادية غير معتمدة طبياً. أقرّ بأن جرعاتي يحددها طبيبي، وأنني سأراجعه قبل اعتماد أي رقم تعرضه. هل توافق؟')) { App.renderSettings(); return; }
+    App.data.profile.doseCalcEnabled = !!on; await App.saveNow(); App.renderMeal();
+  },
+  async selfCheck() {
+    const out = document.getElementById('selfCheckOut'); if (!out) return; out.textContent = '… جارٍ الفحص';
+    const rows = [], ok = (l, v, x = '') => rows.push(`<div style="display:flex;justify-content:space-between;gap:.5rem;font-size:.72rem;padding:.2rem 0"><span>${l}</span><b style="color:${v ? '#059669' : '#dc2626'};text-align:left">${v ? '✓' : '✗'} ${x}</b></div>`);
+    ok('القفل مفعّل ومفتوح', vault.isUnlocked());
+    const sw = !!navigator.serviceWorker?.controller; ok('يعمل بلا إنترنت', sw, sw ? '' : 'أعد فتح التطبيق وأنت متصل');
+    let n = 0; try { for (const k of await caches.keys()) n += (await (await caches.open(k)).keys()).length; } catch {}
+    ok('ملفات التطبيق مخزّنة', n >= 15, n + ' ملف');
+    const per = await navigator.storage?.persisted?.().catch(() => false); ok('حماية من الحذف التلقائي', !!per, per ? '' : 'ثبّت التطبيق على الشاشة الرئيسية');
+    const est = await navigator.storage?.estimate?.().catch(() => null); if (est?.quota) ok('مساحة التخزين', est.usage / est.quota < 0.8, (est.usage / 1048576).toFixed(1) + ' MB');
+    const lb = App.data?.lastBackupAt; ok('نسخة احتياطية خلال 14 يوماً', !!lb && Date.now() - lb <= 14 * 864e5, lb ? fmtDate(lb) : 'لا توجد');
+    ok('الاتصال الخارجي محظور', /connect-src 'self';/.test(document.querySelector('meta[http-equiv="Content-Security-Policy"]')?.content || ''));
+    ok('لا موارد خارجية في الصفحة', !document.querySelector('link[href*="googleapis"],link[href*="gstatic"],script[src^="http"]'));
+    out.innerHTML = rows.join('');
+  },
+  openReport(days) {
+    const d = App.data, hide = confirm('إخفاء اسمك من التقرير؟ (موافق = إخفاء الاسم)'), m = buildReportModel(d, { days, hideName: hide });
+    const rem = RemissionEngine.assess({ profile: d.profile, labs: d.labs, insulinDoses: d.insulinDoses });
+    const foods = PostprandialEngine.foodImpact(d.meals || [], P4.appPool(d)).slice(0, 5), g = m.glucose;
+    const row = (a, b) => `<tr><td style="padding:.3rem .5rem;border:1px solid #cbd5e1">${a}</td><td style="padding:.3rem .5rem;border:1px solid #cbd5e1;font-weight:700">${b}</td></tr>`;
+    const sec = t => `<h3 style="margin:1rem 0 .4rem;font-size:1rem;border-bottom:2px solid #0284c7;padding-bottom:.2rem">${t}</h3>`;
+    let h = `<div class="noprint" style="display:flex;gap:.5rem;margin-bottom:1rem"><button class="btn-primary" onclick="window.print()">🖨️ طباعة / حفظ PDF</button><button class="btn-ghost" onclick="document.getElementById('reportSheet').hidden=true">✕ إغلاق</button></div>
+      <h1 style="font-size:1.3rem;margin:0">تقرير متابعة — DiaCare</h1>
+      <div style="font-size:.8rem;color:#475569">الفترة: آخر ${m.days} يوماً · أُنشئ في ${fmtDateTime(m.generatedAt)}${m.name ? ' · المريض: ' + escape(m.name) : ''}${m.type ? ' · السكري ' + (m.type === 'T1' ? 'النوع الأول' : 'النوع الثاني') : ''}${m.age ? ' · العمر ' + escape(String(m.age)) : ''}</div>`;
+    h += sec('مؤشرات السكر');
+    h += g.sufficient ? `<table style="border-collapse:collapse;width:100%;font-size:.85rem">${row('عدد القراءات', g.count + (m.hasCgm ? ' (يشمل CGM)' : ' (قراءات متقطعة)'))}${row('المتوسط ± الانحراف', Math.round(g.mean) + ' ± ' + Math.round(g.sd) + ' mg/dL')}${row('ضمن المدى 70–180', g.tir + '% (الهدف ≥70%)')}${row('أقل من 70 / أقل من 54', (g.tbr1 + g.tbr2).toFixed(1) + '% / ' + g.tbr2 + '% (الهدف <4% / <1%)')}${row('أعلى من 180 / أعلى من 250', (g.tar1 + g.tar2).toFixed(1) + '% / ' + g.tar2 + '%')}${row('معامل التذبذب CV', g.cv + '% (الهدف ≤36%)')}${row(m.hasCgm ? 'GMI' : 'HbA1c تقديري', m.est.toFixed(1) + '%')}${row('نوبات هبوط', String(m.hypoEpisodes))}</table>` : `<div style="font-size:.85rem">بيانات غير كافية (${m.readingCount} قراءة؛ يلزم 10 على الأقل).</div>`;
+    h += sec('التحاليل والوزن') + `<div style="font-size:.85rem">HbA1c: ${m.labs.length ? m.labs.map(l => l.value + '% (' + fmtDate(l.timestamp) + ')').join(' · ') : 'لا يوجد'}<br>الوزن: ${m.weight ? `${m.weight.from} ← ${m.weight.to} كجم (${m.weight.pct > 0 ? '+' : ''}${m.weight.pct}% خلال ${m.weight.days} يوماً)` : 'لا يكفي للمقارنة'}</div>`;
+    h += sec('العلاج الحالي') + `<div style="font-size:.85rem">${m.meds.length ? m.meds.map(x => escape(`${x.name} (${x.active} ${x.strength})`)).join('<br>') : 'لا أدوية مسجَّلة'}<br>جرعات أنسولين مسجَّلة في الفترة: ${m.insulinDoses}</div>`;
+    h += sec('حالة الهدأة') + `<div style="font-size:.85rem;font-weight:700">${escape(rem.labelAr)}</div><div style="font-size:.75rem;color:#475569">${rem.explain.map(escape).join(' ')}</div>`;
+    if (foods.length) h += sec('أكثر الأطعمة رفعاً للسكر بعد ساعتين') + `<div style="font-size:.85rem">${foods.map(f => `${escape(f.name)}: ${f.avgDelta >= 0 ? '+' : ''}${f.avgDelta} mg/dL (n=${f.n})`).join('<br>')}</div>`;
+    h += `<div style="margin-top:1.2rem;font-size:.7rem;color:#64748b;border-top:1px solid #cbd5e1;padding-top:.5rem">تقرير آلي من بيانات أدخلها المريض بنفسه ولم يُراجَع طبياً. المؤشرات إرشادية ولا تُغني عن التقييم السريري. لا يتضمن توصية بتعديل أي دواء.</div>`;
+    let s = document.getElementById('reportSheet'); if (!s) { s = document.createElement('div'); s.id = 'reportSheet'; document.body.appendChild(s); }
+    s.innerHTML = h; s.hidden = false; s.scrollTop = 0;
+  },
+};
+window.P5 = P5;
+
+{ // أنماط: تقرير الطباعة + تباين عالٍ
+  const st = document.createElement('style');
+  st.textContent = '#reportSheet{position:fixed;inset:0;z-index:300;background:#fff;color:#0f172a;overflow:auto;padding:1rem;direction:rtl}@media print{body>*:not(#reportSheet){display:none!important}#reportSheet{position:static;overflow:visible;padding:0}.noprint{display:none!important}}body.hc{--text:#000;--muted:#1f2937;--border:#475569}body.hc .card{border-color:#334155}body.hc .input-base{border-color:#0f172a}body.hc [style*="color:#64748b"],body.hc [style*="color:#94a3b8"],body.hc [style*="color:#475569"]{color:#1e293b!important}';
+  document.head.appendChild(st);
+  P5.applyPrefs();
+  document.querySelectorAll('h1,h3,p,div').forEach(e => { if (!e.children.length && /v17\.1/.test(e.textContent)) e.textContent = e.textContent.replace('v17.1', 'v18'); });
+}
+
+// ── أطعمة مصرية إضافية (تقريبية: كربوهيدرات لكل وحدة؛ راجِعها أخصائي التغذية وعدّلها بحرية) ──
+[['فينو (رغيف صغير)', 'رغيف', 28], ['عيش شامي', 'رغيف', 30], ['توست', 'شريحة', 13], ['مكرونة مطبوخة', 'كوب', 40], ['أرز أبيض مطبوخ', 'كوب', 45], ['بطاطس مسلوقة', 'متوسطة', 30], ['بطاطس مقلية', 'حصة 100جم', 38], ['بطاطا مشوية', 'متوسطة', 27], ['فاصوليا بيضاء مطبوخة', 'كوب', 40], ['حمص مطبوخ', 'كوب', 45], ['لوبيا مطبوخة', 'كوب', 35], ['ترمس', 'كوب', 16], ['طعمية/فلافل', 'قرص', 5], ['ملوخية مطبوخة', 'كوب', 6], ['بامية مطبوخة', 'كوب', 10], ['سبانخ مطبوخة', 'كوب', 7], ['طماطم', 'متوسطة', 5], ['خيار', 'متوسطة', 4], ['برتقال', 'ثمرة', 15], ['مانجو', 'كوب', 25], ['عنب', 'كوب', 27], ['بطيخ', 'كوب', 11], ['زبادي', 'علبة', 8], ['بيض', 'حبة', 1], ['عسل', 'ملعقة صغيرة', 6], ['عصير برتقال طبيعي', 'كوب', 26], ['مشروب غازي', 'علبة', 35]]
+  .forEach(([name, unit, carbs], i) => { if (!FOODS.some(f => f.name === name)) FOODS.push({ id: 'eg_' + i, name, unit, carbs, fiber: 0, gl: 0 }); });
+
+// ── حاسبة الجرعة: معطّلة افتراضياً حتى يُقرّ المستخدم (حماية سلامة وتنظيمية) ──
+{
+  const _rmeal = App.renderMeal.bind(App);
+  App.renderMeal = function () {
+    _rmeal();
+    const box = document.getElementById('t1DoseBox'); if (!box) return;
+    let note = document.getElementById('doseGateNote'); if (note) note.remove();
+    if (!box.hidden && !this.data.profile.doseCalcEnabled) {
+      box.hidden = true; note = document.createElement('div'); note.id = 'doseGateNote';
+      note.style.cssText = 'font-size:.72rem;color:#92400e;background:#fffbeb;border-radius:.5rem;padding:.5rem;margin-top:.5rem';
+      note.textContent = '🧮 حاسبة الجرعة معطّلة افتراضياً لسلامتك. لتفعيلها بإشراف طبيبك: ⚙️ الإعدادات.';
+      box.parentNode.insertBefore(note, box);
+    }
+  };
+}
+
+// ── نسخة احتياطية: تسجيل آخر نسخة + تذكير ──
+{
+  const _eb = vault.exportBackup.bind(vault);
+  vault.exportBackup = async (...a) => { const r = await _eb(...a); if (App.data) { App.data.lastBackupAt = Date.now(); App.save(); } return r; };
+  const _rh = App.renderHome.bind(App);
+  App.renderHome = function () {
+    _rh();
+    const d = this.data, host = document.getElementById('tab-home'); if (!host) return;
+    let el = document.getElementById('backupNudge'); if (el) el.remove();
+    const recs = ['readings', 'labs', 'meals', 'insulinDoses', 'measurements'].reduce((s, k) => s + (d[k] || []).length, 0), age = d.lastBackupAt ? Date.now() - d.lastBackupAt : Infinity;
+    if (recs >= 10 && age > 14 * 864e5) {
+      el = document.createElement('div'); el.id = 'backupNudge'; el.className = 'card'; el.style.cssText = 'padding:.9rem;border:2px solid #f59e0b;background:#fffbeb';
+      el.innerHTML = `<div style="font-weight:700;font-size:.85rem;color:#92400e">💾 ${d.lastBackupAt ? 'مرّ أكثر من 14 يوماً على آخر نسخة احتياطية' : 'لم تأخذ نسخة احتياطية بعد'}</div><div style="font-size:.72rem;color:#92400e;margin:.3rem 0">بياناتك على هذا الجهاز فقط؛ إن ضاع الهاتف ضاعت. النسخة مشفّرة ولا يقرؤها غيرك.</div><button class="btn-primary" style="width:100%;background:#d97706" onclick="App.exportData()">حفظ نسخة مشفّرة الآن</button>`;
+      host.insertBefore(el, host.firstChild);
+    }
+  };
+}
+
+// ── خارطة الهدأة: تقدّم الوزن + سياق تجربة DiRECT ──
+{
+  const _rp2 = App.renderProfile.bind(App);
+  App.renderProfile = function () {
+    _rp2();
+    const d = this.data, host = document.getElementById('tab-profile'); if (!host) return;
+    let card = document.getElementById('roadmapCard'); if (card) card.remove();
+    if (d.profile?.diabetesType !== 'T2') return;
+    const wp = weightProgress((d.measurements || []).filter(x => x.weight).map(x => ({ t: x.timestamp, w: x.weight })));
+    card = document.createElement('div'); card.id = 'roadmapCard'; card.className = 'card'; card.style.padding = '1rem';
+    let body;
+    if (!wp) body = 'سجّل وزنك مرتين على الأقل (من بطاقة «الوزن والخصر») لتظهر خارطة تقدّمك.';
+    else {
+      const t = directTier(wp.lossKg), pct = Math.max(0, Math.min(100, wp.lossPct / 15 * 100));
+      body = `<div style="font-size:.85rem">فقدتَ <b>${wp.lossKg} كجم</b> (${wp.lossPct}%) خلال ${wp.days} يوماً: ${wp.baseline} ← ${wp.latest} كجم.</div>
+        <div style="height:10px;background:#e2e8f0;border-radius:5px;overflow:hidden;margin:.5rem 0"><div style="width:${pct}%;height:100%;background:linear-gradient(90deg,#059669,#10b981)"></div></div>
+        <div style="font-size:.7rem;color:#64748b">الشريط يصل للامتلاء عند فقدان 15% من الوزن الأول.</div>
+        <div style="font-size:.75rem;background:#f0f9ff;border-radius:.5rem;padding:.5rem;margin-top:.5rem;line-height:1.7">في تجربة <b>DiRECT</b> (Lancet 2018) بلغت نسبة الهدأة بعد 12 شهراً <b>${t.pct}%</b> بين من فقدوا <b>${t.band}</b>. هذه نتيجة مجموعة داخل برنامج غذائي مُشرَف عليه لمرضى النوع الثاني (≤6 سنوات من التشخيص، بلا أنسولين)، وليست وعداً أو توقعاً لحالتك.</div>`;
+    }
+    card.innerHTML = '<h3 style="font-weight:700;font-size:.875rem;margin:0 0 .6rem">🧭 خارطة الهدأة</h3>' + body + '<div style="font-size:.65rem;color:#94a3b8;margin-top:.5rem">لا تُوقف دواءً ولا تغيّر نظامك بدون طبيبك.</div>';
+    host.appendChild(card);
+  };
+}
+
+// ── التقرير + الإعدادات + فحص الجاهزية + إتاحة الوصول ──
+{
+  const _irx = App.renderIR.bind(App);
+  App.renderIR = function () {
+    _irx();
+    const host = document.getElementById('tab-ir'); if (!host || document.getElementById('reportCard')) return;
+    const c = document.createElement('div'); c.id = 'reportCard'; c.className = 'card'; c.style.padding = '1rem';
+    c.innerHTML = '<h3 style="font-weight:700;font-size:.875rem;margin:0 0 .5rem">👨‍⚕️ تقرير للطبيب</h3><div style="font-size:.72rem;color:#64748b;margin-bottom:.5rem">يُنشأ على جهازك فقط، وتقرر أنت هل ترسله ولمن. يمكن حفظه PDF من نافذة الطباعة.</div><div style="display:flex;gap:.5rem"><button class="btn-primary" style="flex:1" onclick="P5.openReport(14)">آخر 14 يوماً</button><button class="btn-ghost" style="flex:1" onclick="P5.openReport(30)">آخر 30 يوماً</button></div>';
+    host.insertBefore(c, host.children[1] || null);
+  };
+  const _rs = App.renderSettings.bind(App);
+  App.renderSettings = function () {
+    _rs();
+    const box = document.getElementById('settingsContent'); if (!box) return;
+    const p = P5.prefs(), s = p.scale || 1, on = !!this.data.profile?.doseCalcEnabled;
+    const sb = (v, t) => `<button class="${Math.abs(s - v) < .01 ? 'btn-primary' : 'btn-ghost'}" style="flex:1;font-size:${.8 + v * .2}rem" onclick="P5.setPref('scale',${v});App.renderSettings()">${t}</button>`;
+    box.insertAdjacentHTML('beforeend', `<hr style="border:none;border-top:1px solid #e2e8f0;width:100%">
+      <div style="font-size:.8rem;font-weight:700">♿ حجم الخط</div><div style="display:flex;gap:.4rem">${sb(1, 'أ')}${sb(1.15, 'أ+')}${sb(1.3, 'أ++')}</div>
+      <label style="font-size:.8rem;display:flex;gap:.5rem;align-items:center"><input type="checkbox" ${p.hc ? 'checked' : ''} onchange="P5.setPref('hc',this.checked)"> تباين عالٍ</label>
+      <label style="font-size:.75rem;display:flex;gap:.5rem;align-items:flex-start"><input type="checkbox" ${on ? 'checked' : ''} onchange="P5.toggleDose(this.checked)"> تفعيل حاسبة جرعة الأنسولين (استرشادية — بإشراف طبيبك)</label>
+      <button class="btn-ghost" style="width:100%;text-align:right" onclick="P5.openReport(14);Modal.close('settingsDialog')">📄 تقرير للطبيب</button>
+      <button class="btn-ghost" style="width:100%;text-align:right" onclick="P5.selfCheck()">🩺 فحص جاهزية التطبيق</button><div id="selfCheckOut"></div>
+      <div style="font-size:.65rem;color:#94a3b8;text-align:center">DiaCare v${VERSION} · ${BUILD}</div>`);
+  };
+}
+
 // ═══ BOOT (FIXED #2: listener setup outside !data guard) ═══
 (async function boot() {
   try {
