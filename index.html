@@ -280,6 +280,7 @@ header.bg-emerald-800{background:linear-gradient(135deg,#065f46 0%,#064e3b 100%)
 <script type="module">
 'use strict'; 
 import { createVault, idbMetaStore, checkPassphrase } from './vault.js';
+import { summarize, safetyFlags, eA1c, weightChange, a1cDiscordance, hypoEpisodes, unionById } from './core/metabolic.js'; 
 const VERSION = '18.0.0';
 const BUILD = '2026.12-REMISSION';
 
@@ -2171,6 +2172,201 @@ PWA.init = function () {
     }
   } catch {}
 };
+// ═══ PHASE 4 — الوضع الشخصي · مؤشرات 14 يوماً · سلامة الجرعات · قياسات الوزن · دمج النسخ ═══
+const P4 = {
+  pool(d) { const m = (d.readings || []).map(r => ({ t: r.timestamp, v: r.value, src: 'manual' })), c = (d.cgmReadings || []).map(r => ({ t: r.timestamp, v: r.value, src: 'cgm' })); return m.concat(c).sort((a, b) => a.t - b.t); },
+  latest(d) { const p = this.pool(d); return p[p.length - 1] || null; },
+  appPool(d) { return this.pool(d).map(x => ({ timestamp: x.t, value: x.v, source: x.src })); },
+  async saveMeasure() {
+    const w = parseFloat(document.getElementById('mWeight').value), c = parseFloat(document.getElementById('mWaist').value);
+    const okW = w >= 20 && w <= 300, okC = c >= 40 && c <= 200;
+    if (!okW && !okC) return ToastManager.show('أدخل وزناً (20–300 كجم) أو خصراً (40–200 سم)', 'error');
+    const rec = { id: uid(), timestamp: Date.now() }; if (okW) rec.weight = w; if (okC) rec.waist = c;
+    (App.data.measurements = App.data.measurements || []).push(rec);
+    if (okW) App.data.profile.weight = w; if (okC) App.data.profile.waist = c;
+    await App.saveNow(); App.renderProfile(); App.renderSafetyAlerts(); ToastManager.show('✅ تم الحفظ', 'success');
+  },
+  async toggleDiet(on) { App.data.profile.carbRestriction = !!on; await App.saveNow(); App.renderSafetyAlerts(); },
+};
+window.P4 = P4;
+
+// ── الوضع الشخصي: مريض واحد لكل جهاز، بلا حسابات مدير/طبيب ──
+const Personal = {
+  skeleton() { return { version: 18, personal: true, auth: { admin: null, clients: [], doctors: [] }, profile: null, readings: [], insulinDoses: [], labs: [], meals: [], measurements: [], cgmReadings: [], cgmSettings: { source: 'off', interval: 300, thresholds: { low: 70, high: 180 }, sound: true }, messages: [], auditLog: [], auditHmac: [], doctorNotes: [], pendingAdjustments: [], settings: { sync: { adapter: 'local', autoSync: 'off' } }, _changeLog: [], _tombstones: {}, _lastSyncAt: 0, locale: I18n.current, consent: { accepted: true, acceptedAt: Date.now(), version: '1.0' }, fhirExports: [] }; },
+  async createFresh() { App.data = this.skeleton(); await this.enter(); },
+  async convertExisting() { if (!confirm('سيعمل التطبيق بحساب شخصي واحد وتُخفى شاشات المدير والطبيب على هذا الجهاز. متابعة؟')) return; await this.enter(); },
+  async enter() { App.data.personal = true; App.data.currentUserId = 'self'; document.body.classList.add('personal'); await App.saveNow(); Auth.enterApp(); },
+};
+{
+  const sty = document.createElement('style');
+  sty.textContent = '@keyframes alert-ring{0%{box-shadow:0 0 0 0 rgba(220,38,38,.7)}100%{box-shadow:0 0 0 14px rgba(220,38,38,0)}}body.personal button[onclick="App.openInbox()"],body.personal button[onclick="SyncUI.openConfig()"],body.personal #daysRemaining,body.personal #tab-more>.card:first-child{display:none!important}';
+  document.head.appendChild(sty);
+  const _showLogin = Auth.showLogin.bind(Auth), _showSetup = Auth.showAdminSetup.bind(Auth), _logout = Auth.logout.bind(Auth);
+  Auth.showLogin = function () { return App.data?.personal ? Personal.enter() : _showLogin(); };
+  Auth.showAdminSetup = function () { return App.data?.personal ? Personal.enter() : _showSetup(); };
+  Auth.logout = async function () { if (App.data?.personal) { try { await App.saveNow(); } catch {} vault.lock(); location.reload(); return; } return _logout(); };
+  const addBtn = (screen, label, fn) => { const card = document.querySelector('#' + screen + ' .card'); if (!card) return; const b = document.createElement('button'); b.type = 'button'; b.className = 'btn-primary'; b.style.cssText = 'width:100%;margin-bottom:.75rem;background:#059669'; b.textContent = label; b.onclick = fn; card.insertBefore(b, card.children[1] || null); };
+  addBtn('adminSetupScreen', '👤 استخدام شخصي — مريض واحد على هذا الجهاز (موصى به)', () => Personal.createFresh());
+  addBtn('loginScreen', '👤 الدخول الشخصي بدون حساب', () => Personal.convertExisting());
+}
+
+// ── قياسات الوزن والخصر + النظام الغذائي ──
+{
+  const _rp = App.renderProfile.bind(App);
+  App.renderProfile = function () {
+    _rp();
+    const host = document.getElementById('tab-profile'), d = this.data; if (!host) return;
+    let card = document.getElementById('measuresCard');
+    if (!card) { card = document.createElement('div'); card.id = 'measuresCard'; card.className = 'card'; card.style.padding = '1rem'; host.appendChild(card); }
+    const all = (d.measurements || []).slice().sort((a, b) => b.timestamp - a.timestamp);
+    const wc = weightChange(all.filter(x => x.weight).map(x => ({ t: x.timestamp, w: x.weight })), 30);
+    const trend = wc ? `تغيّر الوزن خلال ${wc.days} يوماً: <b>${wc.pct > 0 ? '+' : ''}${wc.pct}%</b> (${wc.from} ← ${wc.to} كجم)` : 'سجّل وزنك مرتين بينهما 7 أيام على الأقل لعرض الاتجاه.';
+    card.innerHTML = `<h3 style="font-weight:700;font-size:.875rem;margin:0 0 .75rem">⚖️ الوزن والخصر</h3>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:.5rem"><input type="number" id="mWeight" class="input-base" placeholder="الوزن (كجم)" step="0.1"><input type="number" id="mWaist" class="input-base" placeholder="الخصر (سم)" step="0.5"></div>
+      <label style="display:flex;gap:.5rem;align-items:center;font-size:.75rem;margin:.6rem 0"><input type="checkbox" id="mDiet" ${d.profile?.carbRestriction ? 'checked' : ''} onchange="P4.toggleDiet(this.checked)"> أتبع حالياً نظاماً منخفض الكربوهيدرات أو صياماً متقطعاً</label>
+      <button onclick="P4.saveMeasure()" class="btn-primary" style="width:100%">💾 حفظ القياس</button>
+      <div style="font-size:.75rem;color:#0369a1;margin-top:.6rem">${trend}</div>
+      ${all.slice(0, 5).map(m => `<div style="font-size:.7rem;color:#64748b;padding:.25rem 0;border-bottom:1px solid #e2e8f0">${fmtDate(m.timestamp)}${m.weight ? ' · ' + m.weight + ' كجم' : ''}${m.waist ? ' · خصر ' + m.waist + ' سم' : ''}</div>`).join('')}`;
+  };
+}
+
+// ── تنبيهات أمان أدق: حداثة القراءة، نوبات الهبوط، فقدان الوزن مع دواء خافض ──
+App.renderSafetyAlerts = function () {
+  const c = document.getElementById('safetyAlertsContainer'); if (!c || !this.data?.profile) return;
+  const d = this.data, now = Date.now(), alerts = [], last = P4.latest(d), pool = P4.pool(d);
+  if (last && now - last.t <= 3 * 3600000) {
+    if (last.v < 54) alerts.push({ level: 'urgent', text: '🚨 هبوط شديد — خذ 15 جم سكر سريع الآن. إن لم تستطع البلع أو فقدت الوعي: اتصل بالإسعاف فوراً.' });
+    else if (last.v < 70) alerts.push({ level: 'high', text: '⚠️ هبوط — خذ 15 جم سكر سريع وأعد القياس بعد 15 دقيقة.' });
+    if (last.v >= 300 && d.profile.diabetesType === 'T1') alerts.push({ level: 'urgent', text: '🚨 السكر ≥300 في النوع الأول — افحص الكيتونات.' });
+  }
+  const cg = (d.cgmReadings || []).slice(-30);
+  if (cg.length >= 2 && now - cg[cg.length - 1].timestamp <= 30 * 60000) { const p = PredictiveAlertEngine.predict(cg, 45); if (p && p.value <= 70 && cg[cg.length - 1].value > 70) alerts.push({ level: 'high', text: `🔮 يُتوقع هبوط إلى ~${p.value} خلال ${p.minutesAhead} دقيقة.` }); }
+  const onSU = (d.profile.medications || []).some(m => !m.stoppedAt && /gliclazide|glimepiride|glyburide|glibenclamide|glipizide|repaglinide|nateglinide|chlorpropamide/i.test(m.active || ''));
+  const onIns = (d.insulinDoses || []).some(x => x.timestamp >= now - 14 * 864e5), risky = onSU || onIns;
+  const wc = weightChange((d.measurements || []).filter(x => x.weight).map(x => ({ t: x.timestamp, w: x.weight })), 30);
+  const flags = safetyFlags({ lastGlucose: null, onInsulinOrSU: risky, weightLossPctRecent: wc ? -wc.pct : 0, carbRestrictionActive: !!d.profile.carbRestriction, recentHypoCount7d: hypoEpisodes(pool.map(x => ({ t: x.t, v: x.v })), { days: 7 }) });
+  for (const f of flags) {
+    if (f.code === 'RECURRENT_HYPO') alerts.push({ level: 'high', text: risky ? '⚠️ هبوط متكرر (مرتان فأكثر خلال 7 أيام) مع دواء/أنسولين قد يسبب هبوطاً — لا تعدّل الجرعة بنفسك، راجع طبيبك.' : '⚠️ هبوط متكرر خلال 7 أيام — راجع طبيبك لمعرفة السبب.' });
+    if (f.code === 'DOSE_REVIEW_DOCTOR') alerts.push({ level: 'high', text: '⚠️ فقدان وزن ملحوظ أو نظام غذائي مقيِّد مع دواء/أنسولين خافض للسكر يرفع خطر الهبوط — راجع طبيبك قبل أي تغيير، فقد تحتاج الجرعة إلى مراجعة.' });
+  }
+  c.innerHTML = alerts.map(a => `<div class="alert-banner alert-banner-${a.level === 'urgent' ? 'urgent' : 'high'}">${escape(a.text)}</div>`).join('');
+};
+
+// ── لوحة مؤشرات 14 يوماً + استجابة الأطعمة من كل القراءات ──
+{
+  const _ir = App.renderIR.bind(App);
+  App.renderIR = function () {
+    _ir();
+    const d = this.data, host = document.getElementById('tab-ir'); if (!host) return;
+    let card = document.getElementById('metricsCard');
+    if (!card) { card = document.createElement('div'); card.id = 'metricsCard'; card.className = 'card'; card.style.padding = '1rem'; host.insertBefore(card, host.firstChild); }
+    const pool = P4.pool(d).filter(x => x.t >= Date.now() - 14 * 864e5);
+    const s = summarize(pool.map(x => ({ t: x.t, v: x.v })), { minCount: 10 });
+    const H = '<h3 style="font-weight:700;font-size:.875rem;margin:0 0 .75rem">📊 مؤشرات آخر 14 يوماً</h3>';
+    if (!s.sufficient) card.innerHTML = H + `<div style="font-size:.75rem;color:#64748b">يلزم 10 قراءات على الأقل خلال 14 يوماً (لديك ${s.count}).</div>`;
+    else {
+      const hasCgm = pool.some(x => x.src === 'cgm'), est = hasCgm ? s.gmi : eA1c(s.mean), days = new Set(pool.map(x => new Date(x.t).toDateString())).size;
+      const col = ok => ok ? '#059669' : '#dc2626', tbr = +(s.tbr1 + s.tbr2).toFixed(1), tar = +(s.tar1 + s.tar2).toFixed(1);
+      const seg = (w, bg) => w > 0 ? `<div style="width:${w}%;background:${bg}"></div>` : '';
+      const lab = (d.labs || []).filter(l => l.type === 'hba1c' && Date.now() - l.timestamp <= 90 * 864e5).sort((a, b) => b.timestamp - a.timestamp)[0];
+      const dc = lab ? a1cDiscordance(est, lab.value) : null;
+      const row = (n, v, t, ok) => `<div style="display:flex;justify-content:space-between;font-size:.8rem;padding:.3rem 0;border-bottom:1px solid #e2e8f0"><span>${n} <span style="color:#94a3b8;font-size:.65rem">(${t})</span></span><strong style="color:${col(ok)}">${v}</strong></div>`;
+      card.innerHTML = H + `<div style="display:flex;height:14px;border-radius:7px;overflow:hidden;margin-bottom:.6rem">${seg(s.tbr2, '#7f1d1d')}${seg(s.tbr1, '#dc2626')}${seg(s.tir, '#059669')}${seg(s.tar1, '#f59e0b')}${seg(s.tar2, '#ea580c')}</div>`
+        + row('ضمن المدى 70–180', s.tir + '%', 'الهدف ≥70%', s.tir >= 70) + row('أقل من 70', tbr + '%', 'الهدف <4%', tbr < 4) + row('أقل من 54', s.tbr2 + '%', 'الهدف <1%', s.tbr2 < 1) + row('أعلى من 180', tar + '%', 'الهدف <25%', tar < 25)
+        + row('تذبذب السكر CV', s.cv + '%', 'الهدف ≤36%', s.cv <= 36) + row('المتوسط', Math.round(s.mean) + ' mg/dL', `SD ${Math.round(s.sd)}`, true)
+        + `<div style="font-size:.8rem;padding:.4rem 0"><b>${hasCgm ? 'GMI' : 'HbA1c تقديري'}: ${est.toFixed(1)}%</b></div>`
+        + (dc && dc.flag ? `<div style="font-size:.7rem;background:#fffbeb;color:#92400e;border-radius:.5rem;padding:.5rem;margin-top:.25rem">يختلف التقدير بمقدار ${Math.abs(dc.diff)}% عن تحليلك المخبري (${lab.value}%). هذا شائع بين الأفراد؛ اعتمد التحليل المخبري في القرارات.</div>` : '')
+        + `<div style="font-size:.65rem;color:#94a3b8;margin-top:.4rem">${s.count} قراءة على ${days} يوماً من 14${hasCgm ? '' : ' · قراءات متقطعة: التقدير أقل دقة من جهاز CGM'} · إرشادي وليس تشخيصاً</div>`;
+    }
+    const foodEl = document.getElementById('foodImpactDisplay');
+    if (foodEl) {
+      const impact = PostprandialEngine.foodImpact(d.meals || [], P4.appPool(d));
+      foodEl.innerHTML = impact.length ? impact.map(f => `<div style="display:flex;justify-content:space-between;padding:.4rem 0;border-bottom:1px solid #e2e8f0;font-size:.8rem"><span>${escape(f.name)} <span style="color:#94a3b8;font-size:.65rem">(n=${f.n})</span></span><strong style="color:${f.avgDelta >= 70 ? '#dc2626' : f.avgDelta >= 40 ? '#f59e0b' : '#059669'}">${f.avgDelta >= 0 ? '+' : ''}${f.avgDelta} mg/dL</strong></div>`).join('')
+        : '<div style="font-size:.75rem;color:#64748b;text-align:center">سجّل وجبات (زر 📝 في تبويب الطعام) مع قراءة سكر قبل الأكل وأخرى بعد ساعتين — يلزم 3 أمثلة على الأقل لكل صنف</div>';
+    }
+  };
+}
+
+// ── الهدأة: لا تُعلَن مع أنسولين حديث ولا بتحليل أقدم من 6 أشهر ──
+{
+  const _as = RemissionEngine.assess.bind(RemissionEngine);
+  RemissionEngine.assess = function (args) {
+    const r = _as(args), now = Date.now();
+    if (r.status !== 'pharma_control' && (args.insulinDoses || []).some(x => x.timestamp >= now - 30 * 864e5))
+      return { status: 'pharma_control', color: '#0284c7', labelAr: 'ضبط دوائي (أنسولين خلال آخر 30 يوماً)', labelEn: 'Pharmacological control (insulin in last 30 days)', explain: ['سُجّلت جرعة أنسولين خلال آخر 30 يوماً، فلا يُحتسب الوضع هدأة سكرية.'] };
+    if (r.status === 'remission') {
+      const a = (args.labs || []).filter(l => l.type === 'hba1c').sort((x, y) => y.timestamp - x.timestamp)[0];
+      if (a && now - a.timestamp > 180 * 864e5) return { status: 'stale', color: '#f59e0b', daysOff: r.daysOff, labelAr: 'تحليل HbA1c قديم (أكثر من 6 أشهر) — أعد التحليل لتأكيد الهدأة', labelEn: 'HbA1c older than 6 months — retest to confirm remission', explain: ['آخر تحليل أقدم من 6 أشهر، فلا يكفي لإعلان الهدأة. أعد التحليل.'] };
+    }
+    return r;
+  };
+}
+
+// ── حاسبة الجرعة: قراءة حديثة فقط (≤20 دقيقة) من كل المصادر، ورسائل عربية، وعرض التحذيرات ──
+{
+  const AR = { 'Plan incomplete': 'خطة الجرعات غير مكتملة — راجع طبيبك', 'BG < 70 — treat hypo first': 'السكر أقل من 70 — عالج الهبوط أولاً ولا تحسب جرعة', 'BG falling': 'السكر ينخفض — لا تأخذ جرعة الآن، أعد القياس بعد 15 دقيقة', 'Invalid carbs': 'كمية الكربوهيدرات غير صالحة', 'Carbs > 300g': 'الكربوهيدرات أكثر من 300 جم — راجع الكمية', 'DKA possible': 'السكر مرتفع جداً — افحص الكيتونات وتواصل مع طبيبك أو الطوارئ', 'Check ketones': 'افحص الكيتونات', 'Capped': 'قُيِّدت الجرعة بالحد الأقصى المسموح' };
+  const tr = s => AR[s] || s;
+  App.calculateDose = function () {
+    const carbs = this._mealBuffer.reduce((s, i) => s + (i.carbs || 0), 0), el = document.getElementById('doseResult');
+    if (carbs <= 0) return ToastManager.show('أضف طعاماً أولاً', 'error');
+    el.hidden = false;
+    const lock = m => { el.innerHTML = `<div class="dose-display" style="background:#fef2f2;border-color:#dc2626"><div style="color:#991b1b;font-weight:700">${m.map(escape).join('<br>')}</div></div>`; };
+    const last = P4.latest(this.data);
+    if (!last) return lock(['سجّل قراءة سكر أولاً.']);
+    if (Date.now() - last.t > 20 * 60000) return lock(['آخر قراءة سكر أقدم من 20 دقيقة. سجّل قراءة جديدة قبل حساب الجرعة.']);
+    const pool = P4.appPool(this.data), iob = IOB.calculate(this.data.insulinDoses).total, trend = TrendEngine.getTrend(TrendEngine.computeRate(pool, 15));
+    const r = DoseCalc.calculate({ bg: last.v, trend, carbs, iob, plan: this.data.profile.plan, diabetesType: this.data.profile.diabetesType });
+    if (r.locked) return lock(r.errors.map(tr));
+    el.innerHTML = `<div class="dose-display"><div style="font-size:.75rem;color:#64748b">الجرعة المقترحة (استرشادية)</div><div style="font-size:2rem;font-weight:800;color:#0369a1">${r.range[0]}–${r.range[1]} وحدة</div><div style="font-size:.7rem;color:#475569;margin-top:.5rem">وجبة: ${r.breakdown.meal} · تصحيح: ${r.breakdown.correction} · أنسولين نشط: −${r.breakdown.iob}</div>${r.warnings.map(w => `<div style="font-size:.75rem;color:#92400e;font-weight:700;margin-top:.4rem">⚠️ ${escape(tr(w))}</div>`).join('')}<div style="font-size:.65rem;color:#94a3b8;margin-top:.5rem">لا تتجاوز الجرعة الموصوفة لك، وراجع طبيبك قبل اعتماد أي رقم.</div></div>`;
+    AuditLog.record('patient:' + this.data.currentUserId, 'dose_calculated', null, { result: r });
+  };
+  App.logMeal = function () {
+    const items = this._mealBuffer, total = +items.reduce((s, i) => s + (i.carbs || 0), 0).toFixed(1);
+    if (total <= 0) return ToastManager.show('أضف طعاماً أولاً', 'error');
+    const last = P4.latest(this.data), preBG = last && Date.now() - last.t <= 20 * 60000 ? last.v : null;
+    (this.data.meals = this.data.meals || []).push({ id: uid(), timestamp: Date.now(), items: items.map(i => ({ name: i.name, carbs: +i.carbs.toFixed(1) })), totalCarbs: total, preBG });
+    this.save(); AuditLog.record('patient:' + this.data.currentUserId, 'log_meal', null, { totalCarbs: total });
+    this._mealBuffer = []; this.renderMealItems();
+    ToastManager.show(preBG != null ? '✅ تم حفظ الوجبة — سجّل قراءة سكر بعد ساعتين لتحليل الاستجابة' : '✅ تم الحفظ — سجّل قراءة سكر قبل الأكل مباشرة في المرة القادمة لتحليل أدق', 'success');
+  };
+}
+
+// ── بروتوكول الهبوط الكامل ──
+{
+  const _hy = App.openHypoProtocol.bind(App);
+  App.openHypoProtocol = function () {
+    const box = document.querySelector('#hypoDialog .card > div:last-child');
+    if (box && !box.dataset.p4) { box.dataset.p4 = '1'; box.innerHTML = `
+      <div style="background:#fef2f2;border-radius:.75rem;padding:.75rem;margin-bottom:.5rem"><div style="font-weight:700;color:#991b1b">1) خذ 15 جم سكر سريع</div><ul style="font-size:.75rem;color:#b91c1c;margin:.25rem 0;padding-right:1rem"><li>نصف كوب عصير أو مشروب غازي عادي</li><li>3 ملاعق صغيرة (شاي) سكر مذابة في ماء</li><li>3–4 أقراص جلوكوز</li></ul></div>
+      <div style="background:#fffbeb;border-radius:.75rem;padding:.75rem;margin-bottom:.5rem;font-size:.75rem;color:#92400e"><b>2) انتظر 15 دقيقة ثم أعد القياس.</b> إن بقي السكر أقل من 70 كرّر الخطوة 1.<br><b>3)</b> بعد عودته للطبيعي: تناول وجبة خفيفة إن كانت وجبتك القادمة بعد أكثر من ساعة.</div>
+      <div style="background:#7f1d1d;color:#fff;border-radius:.75rem;padding:.75rem;font-size:.75rem"><b>🚨 طوارئ:</b> فقدان وعي، تشنج، أو عدم القدرة على البلع → لا تُعطِ شيئاً بالفم، اتصل بالإسعاف فوراً (123 في مصر). أخبر طبيبك بكل نوبة هبوط.</div>`; }
+    _hy();
+  };
+}
+
+// ── دمج نسخة احتياطية مع البيانات الحالية (بدل الاستبدال) ──
+App.mergeBackup = function () {
+  const input = document.createElement('input'); input.type = 'file'; input.accept = '.dcbak,application/json';
+  input.onchange = async e => {
+    try {
+      const text = await e.target.files[0].text(); let json;
+      if (JSON.parse(text).format === 'diacare-backup') { const pass = prompt('عبارة مرور النسخة:'); if (!pass) return; json = await vault.importBackup(text, pass); } else json = text;
+      const inc = JSON.parse(json); if (!inc.version) throw new Error('bad');
+      let added = 0;
+      for (const k of ['readings', 'insulinDoses', 'labs', 'cgmReadings', 'meals', 'measurements']) { const n = (this.data[k] || []).length; this.data[k] = unionById(this.data[k], inc[k]); added += this.data[k].length - n; }
+      await this.saveNow(); this.renderAll(); ToastManager.show(`✅ تم دمج ${added} سجلاً جديداً`, 'success');
+    } catch { ToastManager.show('فشل الدمج: تحقق من الملف والعبارة', 'error'); }
+  };
+  input.click();
+};
+{
+  const _rm = App.renderMore.bind(App);
+  App.renderMore = function () {
+    _rm();
+    const imp = document.querySelector('#tab-more button[onclick="App.importData()"]');
+    if (imp && !document.getElementById('mergeBtn')) { const b = document.createElement('button'); b.id = 'mergeBtn'; b.className = 'btn-ghost'; b.style.cssText = 'width:100%;text-align:right;margin-top:.25rem'; b.textContent = '🔀 دمج نسخة احتياطية (بدون حذف بياناتي)'; b.onclick = () => App.mergeBackup(); imp.after(b); }
+  };
+}
 // ═══ BOOT (FIXED #2: listener setup outside !data guard) ═══
 (async function boot() {
   try {
