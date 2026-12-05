@@ -100,7 +100,24 @@ header.bg-emerald-800{background:linear-gradient(135deg,#065f46 0%,#064e3b 100%)
 <body>
 <noscript><div class="noscript-warning"><div><h1>⚠️ JavaScript مطلوب</h1><p>DiaCare يتطلب تفعيل JavaScript. / DiaCare requires JavaScript enabled.</p></div></div></noscript>
 <a href="#main-content" class="skip-link" data-i18n="a11y.skip">تخطَّ إلى المحتوى الرئيسي</a>
-
+<!-- ============ VAULT SCREEN (المرحلة 2) ============ -->
+<div id="vaultScreen" hidden class="auth-bg" style="display:flex;align-items:center;justify-content:center;padding:1rem"><div class="card" style="padding:1.5rem;max-width:28rem;width:100%">
+<div style="text-align:center;margin-bottom:1rem"><div style="font-size:2.5rem" aria-hidden="true">🔐</div><h1 id="vaultTitle" style="font-size:1.25rem;font-weight:800;color:#0c4a6e;margin:.25rem 0"></h1><p id="vaultHint" style="font-size:.75rem;color:#64748b;margin:0;line-height:1.6"></p></div>
+<div id="vaultForm" style="display:flex;flex-direction:column;gap:.75rem">
+<input type="text" id="vaultRecoveryIn" class="input-base" placeholder="مفتاح الاسترداد XXXX-XXXX-…" autocomplete="off" hidden>
+<input type="password" id="vaultPass" class="input-base" autocomplete="current-password">
+<input type="password" id="vaultPass2" class="input-base" autocomplete="new-password" placeholder="تأكيد عبارة المرور" hidden>
+<div id="vaultMsg" hidden role="alert" style="background:#fef2f2;padding:.5rem;font-size:.75rem;color:#b91c1c;border-radius:.5rem"></div>
+<button id="vaultGo" type="button" class="btn-primary" style="width:100%">متابعة</button>
+<button id="vaultAlt" type="button" style="background:none;border:none;color:#64748b;font-size:.75rem;cursor:pointer;font-family:inherit" hidden></button>
+</div>
+<div id="vaultRecoveryBox" hidden style="display:flex;flex-direction:column;gap:.75rem;text-align:center">
+<div style="background:#fffbeb;border:2px solid #f59e0b;border-radius:.75rem;padding:.75rem;font-size:.75rem;color:#92400e;line-height:1.6">⚠️ هذا <b>مفتاح الاسترداد</b>. يظهر مرة واحدة فقط. اكتبه على ورقة واحفظها بعيداً عن الجهاز. بدونه وبدون العبارة لا يمكن لأحد استرجاع البيانات.</div>
+<div id="vaultRecoveryKey" class="password-mono" style="font-size:1rem;direction:ltr;word-break:break-all"></div>
+<label style="font-size:.75rem;display:flex;gap:.5rem;align-items:center;justify-content:center"><input type="checkbox" id="vaultSaved"> كتبته وحفظته</label>
+<button id="vaultDone" type="button" class="btn-primary" style="width:100%" disabled>ابدأ</button>
+</div>
+</div></div>
 <!-- ============ AUTH SCREENS ============ -->
 <div id="lockoutScreen" hidden class="lock-screen" role="alert" aria-live="assertive"><div class="card" style="max-width:24rem;padding:2rem;text-align:center"><div style="font-size:3.5rem;margin-bottom:1rem" aria-hidden="true">⏳</div><h1 style="font-size:1.25rem;font-weight:800;color:#b91c1c;margin:0 0 .5rem" data-i18n="auth.locked">تم القفل مؤقتاً</h1><div style="background:#fef2f2;border-radius:.75rem;padding:1rem"><div id="lockoutTimer" style="font-size:2.5rem;font-weight:800;color:#b91c1c">30</div><div style="font-size:.75rem;color:#dc2626" data-i18n="auth.secondsRemaining">ثانية متبقية</div></div></div></div>
 
@@ -257,7 +274,8 @@ header.bg-emerald-800{background:linear-gradient(135deg,#065f46 0%,#064e3b 100%)
 <div id="toasts" role="status" aria-live="polite" style="position:fixed;bottom:1rem;right:1rem;left:1rem;z-index:100;display:flex;flex-direction:column"></div>
 
 <script type="module">
-'use strict';
+'use strict'; 
+import { createVault, idbMetaStore, checkPassphrase } from './vault.js';
 const VERSION = '18.0.0';
 const BUILD = '2026.12-REMISSION';
 
@@ -2004,10 +2022,108 @@ const Setup = {
     ToastManager.show('🎉 Welcome', 'success');
   },
 };
+// ═══ LAYER 2b: VAULT GATE (المرحلة 2) — تشفير بعبارة مرور + مفتاح استرداد + نسخ احتياطي مشفّر ═══
+const LegacyCrypto = { enc: Crypto.enc.bind(Crypto), dec: Crypto.dec.bind(Crypto), deleteKey: Crypto.deleteKey.bind(Crypto) };
+const vault = createVault(idbMetaStore());
+Crypto.enc = t => vault.encrypt(t);
+Crypto.dec = p => vault.decrypt(p);
+Crypto.deleteKey = () => vault.destroy();
+window.Vault = vault;
 
+async function readLegacy() {
+  const raws = [];
+  try { raws.push(localStorage.getItem(Config.storageKey)); } catch {}
+  raws.push(await Storage._readIDB());
+  for (const k of Config.oldKeys) { try { raws.push(localStorage.getItem(k)); } catch {} }
+  const present = raws.filter(Boolean); let best = null;
+  for (const raw of present) { try { const d = JSON.parse(await LegacyCrypto.dec(raw)); if (!best || (d.meta?.lastSaved || 0) > (best.meta?.lastSaved || 0)) best = d; } catch {} }
+  return { found: present.length > 0, data: best };
+}
+const downloadText = (name, text) => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type: 'application/octet-stream' })); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000); };
+function startIdleLock(ms = 5 * 60 * 1000) {
+  let t; const lock = async () => { try { await window.App?.saveNow?.(); } catch {} vault.lock(); location.reload(); };
+  const reset = () => { clearTimeout(t); t = setTimeout(lock, ms); };
+  ['click', 'keydown', 'touchstart', 'scroll'].forEach(e => addEventListener(e, reset, { passive: true })); reset();
+}
+
+window.__vaultReady = (async () => {
+  const $ = id => document.getElementById(id);
+  const msg = t => { $('vaultMsg').textContent = t || ''; $('vaultMsg').hidden = !t; };
+  const exists = await vault.exists();
+  const legacy = exists ? { found: false, data: null } : await readLegacy();
+  document.querySelectorAll('[id$="Screen"]').forEach(el => el.hidden = true);
+  $('vaultScreen').hidden = false;
+  let recovery = false;
+  const paint = () => {
+    const create = !exists;
+    $('vaultTitle').textContent = create ? 'إنشاء قفل البيانات' : recovery ? 'الاسترداد بالمفتاح' : 'فتح البيانات';
+    $('vaultHint').textContent = create
+      ? (legacy.data ? 'سيتم تشفير بياناتك الحالية بعبارتك الجديدة، وستُنزَّل نسخة احتياطية مشفّرة تلقائياً.' : 'اختر عبارة مرور قوية (10 أحرف فأكثر). لا يمكن استرجاعها إلا بمفتاح الاسترداد الذي سيظهر لك.')
+      : recovery ? 'اكتب مفتاح الاسترداد ثم عبارة مرور جديدة.' : 'اكتب عبارة المرور لفتح بياناتك على هذا الجهاز.';
+    $('vaultPass').placeholder = recovery ? 'عبارة مرور جديدة (10+)' : 'عبارة المرور';
+    $('vaultPass2').hidden = !create; $('vaultRecoveryIn').hidden = !recovery;
+    $('vaultAlt').hidden = create; $('vaultAlt').textContent = recovery ? '← رجوع' : 'نسيت العبارة؟ استخدم مفتاح الاسترداد';
+    msg('');
+  };
+  paint();
+  $('vaultAlt').onclick = () => { recovery = !recovery; paint(); };
+  return new Promise(resolve => {
+    const finish = () => { $('vaultScreen').hidden = true; startIdleLock(); resolve(); };
+    $('vaultGo').onclick = async () => {
+      const p = $('vaultPass').value; msg(''); $('vaultGo').disabled = true;
+      try {
+        if (!exists) {
+          if (p !== $('vaultPass2').value) return msg('العبارتان غير متطابقتين.');
+          const c = checkPassphrase(p); if (!c.ok) return msg(c.reason);
+          if (legacy.found && !legacy.data && !confirm('تعذّرت قراءة البيانات القديمة. المتابعة ستبدأ بيانات جديدة. هل تريد المتابعة؟')) return;
+          if (legacy.data) downloadText(`diacare-migration-${Date.now()}.dcbak`, await vault.exportBackup(JSON.stringify(legacy.data), p));
+          const { recoveryKey } = await vault.create(p);
+          if (legacy.data) {
+            await Storage.save(legacy.data);
+            const chk = JSON.parse(await Crypto.dec(await Storage._readIDB()));
+            if (chk.meta?.rev !== legacy.data.meta.rev) throw new Error('MIGRATION_VERIFY_FAILED');
+            await LegacyCrypto.deleteKey();
+          }
+          vault.requestPersistence();
+          $('vaultForm').hidden = true; $('vaultRecoveryBox').hidden = false;
+          $('vaultRecoveryKey').textContent = recoveryKey;
+          $('vaultSaved').onchange = () => { $('vaultDone').disabled = !$('vaultSaved').checked; };
+          $('vaultDone').onclick = finish;
+        } else if (recovery) { await vault.resetPassphrase($('vaultRecoveryIn').value, p); finish(); }
+        else { await vault.unlock(p); finish(); }
+      } catch (e) { msg(e.message === 'BAD_SECRET' ? 'عبارة المرور أو المفتاح غير صحيح.' : e.message === 'WEAK_PASSPHRASE' ? 'العبارة الجديدة ضعيفة (10 أحرف فأكثر).' : 'حدث خطأ: ' + e.message); }
+      finally { $('vaultGo').disabled = false; }
+    };
+    $('vaultPass').addEventListener('keydown', e => { if (e.key === 'Enter') $('vaultGo').click(); });
+  });
+})();
+
+// نسخ احتياطي مشفّر محمول (.dcbak) بدل JSON مكشوف
+App.exportData = async function () {
+  const pass = prompt('عبارة مرور النسخة الاحتياطية (احفظها، لا يمكن استرجاعها):');
+  if (!pass) return;
+  const c = checkPassphrase(pass); if (!c.ok) return ToastManager.show(c.reason, 'error');
+  downloadText(`diacare-backup-${Date.now()}.dcbak`, await vault.exportBackup(JSON.stringify(this.data), pass));
+  ToastManager.show('✅ نسخة مشفّرة', 'success');
+};
+App.importData = function () {
+  const input = document.createElement('input'); input.type = 'file'; input.accept = '.dcbak,application/json';
+  input.onchange = async e => {
+    try {
+      const text = await e.target.files[0].text(); let json;
+      if (JSON.parse(text).format === 'diacare-backup') { const pass = prompt('عبارة مرور النسخة:'); if (!pass) return; json = await vault.importBackup(text, pass); }
+      else { if (!confirm('هذا الملف غير مشفّر. متابعة؟')) return; json = text; }
+      const data = JSON.parse(json); if (!data.version) throw new Error('bad');
+      if (!confirm('سيتم استبدال كل البيانات الحالية. متابعة؟')) return;
+      this.data = await Migrations.apply(data); await this.saveNow(); this.renderAll(); ToastManager.show('✅', 'success');
+    } catch { ToastManager.show('فشل الاستيراد: تحقق من الملف والعبارة', 'error'); }
+  };
+  input.click();
+};
 // ═══ BOOT (FIXED #2: listener setup outside !data guard) ═══
 (async function boot() {
   try {
+    await window.__vaultReady;
     ErrorHandler.init();
     ModalManager.initEscape();
     ModalManager.initBackdrop();
