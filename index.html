@@ -2367,6 +2367,15 @@ App.mergeBackup = function () {
     if (imp && !document.getElementById('mergeBtn')) { const b = document.createElement('button'); b.id = 'mergeBtn'; b.className = 'btn-ghost'; b.style.cssText = 'width:100%;text-align:right;margin-top:.25rem'; b.textContent = '🔀 دمج نسخة احتياطية (بدون حذف بياناتي)'; b.onclick = () => App.mergeBackup(); imp.after(b); }
   };
 }
+// إصلاح دخول المريض: تجاهل حالة الأحرف وإيقاف الحرف الكبير التلقائي
+{
+  const _login = Auth.login.bind(Auth);
+  Auth.login = function () { const i = document.getElementById('loginUsername'); i.value = i.value.trim().toLowerCase(); return _login(); };
+  ['loginUsername', 'loginPassword', 'doctorUsername', 'doctorPassword', 'adminLoginPw'].forEach(id => {
+    const el = document.getElementById(id); if (!el) return;
+    el.setAttribute('autocapitalize', 'off'); el.setAttribute('autocorrect', 'off'); el.setAttribute('spellcheck', 'false');
+  });
+}  
 // ═══ BOOT (FIXED #2: listener setup outside !data guard) ═══
 (async function boot() {
   try {
