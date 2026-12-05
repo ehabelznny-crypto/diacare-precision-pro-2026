@@ -1,0 +1,99 @@
+// DiaCare Core v1 — منطق أيضي نقي (بدون DOM ولا شبكة ولا تخزين). كل دالة قابلة للاختبار.
+// المراجع: ADA Standards of Care، الإجماع الدولي لـ CGM/TIR (Battelino 2019)، إجماع ADA للهدأة (Riddle 2021).
+export const GLUCOSE = Object.freeze({ MIN: 20, MAX: 600 });
+export const BANDS = Object.freeze({ L2: 54, L1: 70, HIGH: 180, VHIGH: 250 });
+
+export function validateGlucose(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return { ok: false, reason: 'not_a_number' };
+  if (n < GLUCOSE.MIN || n > GLUCOSE.MAX) return { ok: false, reason: 'out_of_range' };
+  return { ok: true, value: Math.round(n) };
+}
+
+export function classifyGlucose(mgdl) {
+  if (mgdl < BANDS.L2) return { band: 'hypo_l2', urgent: true };
+  if (mgdl < BANDS.L1) return { band: 'hypo_l1', urgent: true };
+  if (mgdl <= BANDS.HIGH) return { band: 'in_range', urgent: false };
+  if (mgdl <= BANDS.VHIGH) return { band: 'high', urgent: false };
+  return { band: 'very_high', urgent: false };
+}
+
+// readings: [{t: epochMs, v: mg/dL}]
+export function summarize(readings, { minCount = 10 } = {}) {
+  const vals = readings.map(r => r.v).filter(v => validateGlucose(v).ok);
+  if (vals.length < minCount) return { sufficient: false, count: vals.length, needed: minCount };
+  const n = vals.length, mean = vals.reduce((a, b) => a + b, 0) / n;
+  const sd = Math.sqrt(vals.reduce((a, b) => a + (b - mean) ** 2, 0) / (n - 1));
+  const pct = f => +(100 * vals.filter(f).length / n).toFixed(1);
+  return {
+    sufficient: true, count: n, mean: +mean.toFixed(1), sd: +sd.toFixed(1),
+    cv: +(100 * sd / mean).toFixed(1),            // هدف CV ≤ 36%
+    gmi: +(3.31 + 0.02392 * mean).toFixed(2),     // تقدير تراكمي وليس بديلاً عن المختبر
+    tir: pct(v => v >= 70 && v <= 180),
+    tbr1: pct(v => v >= 54 && v < 70), tbr2: pct(v => v < 54),
+    tar1: pct(v => v > 180 && v <= 250), tar2: pct(v => v > 250),
+  };
+}
+
+export const a1cToEag = a => +(28.7 * a - 46.7).toFixed(0);
+
+// الهدأة وفق إجماع ADA: A1c < 6.5% بعد ≥ 3 أشهر من إيقاف كل أدوية خفض السكر.
+export function remissionStatus({ a1c, a1cDate, lastGlucoseLoweringDrugStop, onDrugs, now = Date.now() }) {
+  const DAY = 864e5;
+  if (onDrugs) return { status: 'on_medication', note: 'ضبط دوائي — لا يُحتسب هدأة.' };
+  if (!(a1c > 0) || !a1cDate) return { status: 'insufficient', note: 'يلزم تحليل تراكمي مختبري.' };
+  if (!lastGlucoseLoweringDrugStop) return { status: 'insufficient', note: 'تاريخ إيقاف الدواء غير مسجّل.' };
+  if (a1cDate - lastGlucoseLoweringDrugStop < 90 * DAY)
+    return { status: 'pending_wait', note: 'التحليل قبل مرور 3 أشهر على الإيقاف.', retestAfter: lastGlucoseLoweringDrugStop + 90 * DAY };
+  if (now - a1cDate > 180 * DAY) return { status: 'stale', note: 'التحليل أقدم من 6 أشهر.' };
+  return a1c < 6.5 ? { status: 'remission', note: 'يحقق معيار الهدأة؛ يؤكده الطبيب.' }
+                   : { status: 'not_met', note: 'التراكمي ≥ 6.5%.' };
+}
+
+// تنبيهات أمان فقط — لا جرعات ولا توصية بتعديل دواء.
+export function safetyFlags({ lastGlucose, onInsulinOrSU, weightLossPctRecent, carbRestrictionActive, recentHypoCount7d }) {
+  const f = [];
+  if (lastGlucose != null && lastGlucose < 70) f.push({ code: 'HYPO_NOW', severity: lastGlucose < 54 ? 'critical' : 'high' });
+  if (onInsulinOrSU && (weightLossPctRecent >= 5 || carbRestrictionActive)) f.push({ code: 'DOSE_REVIEW_DOCTOR', severity: 'high' });
+  if (recentHypoCount7d >= 2) f.push({ code: 'RECURRENT_HYPO', severity: 'high' });
+  return f;
+}
+
+// ── المرحلة 4 ──
+// HbA1c تقديري من متوسط قراءات متقطعة (معادلة ADAG). يختلف عن GMI الخاص بأجهزة CGM.
+export const eA1c = mean => +((mean + 46.7) / 28.7).toFixed(1);
+
+// تغيّر الوزن (%) بين أول وآخر قياس داخل النافذة؛ يتطلب قياسين بينهما 7 أيام على الأقل. السالب = فقدان.
+export function weightChange(entries, days = 30, now = Date.now()) {
+  const win = entries.filter(e => e.w > 0 && e.t >= now - days * 864e5 && e.t <= now).sort((a, b) => a.t - b.t);
+  if (win.length < 2) return null;
+  const first = win[0], last = win[win.length - 1];
+  if (last.t - first.t < 7 * 864e5) return null;
+  return { pct: +(((last.w - first.w) / first.w) * 100).toFixed(1), from: first.w, to: last.w, days: Math.round((last.t - first.t) / 864e5) };
+}
+
+// فرق التقدير عن التحليل المخبري؛ الفروق ≥0.5% شائعة وتعود لاختلافات فردية.
+export function a1cDiscordance(est, lab, threshold = 0.5) {
+  const diff = +(est - lab).toFixed(1);
+  return { diff, flag: Math.abs(diff) >= threshold };
+}
+
+// عدد نوبات الهبوط (قراءات <70 متتالية بفاصل ≤30 دقيقة = نوبة واحدة) خلال آخر days يوماً.
+export function hypoEpisodes(readings, { days = 7, now = Date.now(), gapMin = 30 } = {}) {
+  const lows = readings.filter(r => r.v < 70 && r.t >= now - days * 864e5 && r.t <= now).sort((a, b) => a.t - b.t);
+  let n = 0, prev = null;
+  for (const r of lows) { if (prev === null || r.t - prev > gapMin * 60000) n++; prev = r.t; }
+  return n;
+}
+
+// دمج قائمتين بالمعرّف (الأحدث _sync يفوز)؛ العناصر بلا id تُحفظ بمفتاح الوقت+القيمة ولا تُحذف.
+export function unionById(a = [], b = []) {
+  const m = new Map();
+  for (const i of [...a, ...b]) {
+    if (!i) continue;
+    const k = i.id || `${i.timestamp}|${i.value ?? i.weight ?? i.totalCarbs ?? ''}`;
+    const ex = m.get(k);
+    if (!ex || (i._sync?.updatedAt || 0) > (ex._sync?.updatedAt || 0)) m.set(k, i);
+  }
+  return [...m.values()].sort((x, y) => (x.timestamp || x.createdAt || 0) - (y.timestamp || y.createdAt || 0));
+}
