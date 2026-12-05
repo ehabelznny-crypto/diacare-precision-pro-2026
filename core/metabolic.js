@@ -97,3 +97,41 @@ export function unionById(a = [], b = []) {
   }
   return [...m.values()].sort((x, y) => (x.timestamp || x.createdAt || 0) - (y.timestamp || y.createdAt || 0));
 }
+
+// ── المرحلة 5 ──
+// تقدّم الوزن منذ أول قياس مسجَّل. lossKg موجب = فقدان.
+export function weightProgress(entries) {
+  const e = entries.filter(x => x.w > 0).sort((a, b) => a.t - b.t);
+  if (e.length < 2) return null;
+  const first = e[0], last = e[e.length - 1];
+  return { baseline: first.w, latest: last.w, lossKg: +(first.w - last.w).toFixed(1), lossPct: +(((first.w - last.w) / first.w) * 100).toFixed(1), days: Math.round((last.t - first.t) / 864e5) };
+}
+
+// نسبة الهدأة عند 12 شهراً حسب الوزن المفقود في تجربة DiRECT (Lean 2018, Lancet): 0% / 7% / 34% / 57% / 86%.
+// ارتباط داخل برنامج مُشرَف عليه (نوع ثانٍ ≤6 سنوات من التشخيص، بلا أنسولين) وليس وعداً فردياً.
+export function directTier(lossKg) {
+  if (!(lossKg > 0)) return { band: 'لا فقدان وزن', pct: 0 };
+  if (lossKg < 5) return { band: 'أقل من 5 كجم', pct: 7 };
+  if (lossKg < 10) return { band: '5 إلى 10 كجم', pct: 34 };
+  if (lossKg < 15) return { band: '10 إلى 15 كجم', pct: 57 };
+  return { band: '15 كجم فأكثر', pct: 86 };
+}
+
+// نموذج تقرير المتابعة (بيانات خام قابلة للاختبار؛ العرض في الواجهة).
+export function buildReportModel(data, { days = 14, now = Date.now(), hideName = false } = {}) {
+  const since = now - days * 864e5;
+  const pool = [...(data.readings || []).map(r => ({ t: r.timestamp, v: r.value, src: 'manual' })), ...(data.cgmReadings || []).map(r => ({ t: r.timestamp, v: r.value, src: 'cgm' }))]
+    .filter(x => x.t >= since && x.t <= now).sort((a, b) => a.t - b.t);
+  const glucose = summarize(pool, { minCount: 10 });
+  const hasCgm = pool.some(x => x.src === 'cgm');
+  const p = data.profile || {};
+  return {
+    days, generatedAt: now, hideName, name: hideName ? null : (p.name || null), type: p.diabetesType || null, age: p.age || null,
+    glucose, hasCgm, est: glucose.sufficient ? (hasCgm ? glucose.gmi : eA1c(glucose.mean)) : null, readingCount: pool.length,
+    hypoEpisodes: hypoEpisodes(pool, { days, now }),
+    labs: (data.labs || []).filter(l => l.type === 'hba1c').sort((a, b) => b.timestamp - a.timestamp).slice(0, 4).map(l => ({ value: l.value, timestamp: l.timestamp })),
+    weight: weightChange((data.measurements || []).filter(x => x.weight).map(x => ({ t: x.timestamp, w: x.weight })), 90, now),
+    meds: (p.medications || []).filter(m => !m.stoppedAt).map(m => ({ name: m.nameEn || m.nameAr, active: m.active, strength: m.strength })),
+    insulinDoses: (data.insulinDoses || []).filter(d => d.timestamp >= since).length,
+  };
+}
