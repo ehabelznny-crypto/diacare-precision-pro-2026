@@ -280,7 +280,7 @@ header.bg-emerald-800{background:linear-gradient(135deg,#065f46 0%,#064e3b 100%)
 <script type="module">
 'use strict'; 
 import { createVault, idbMetaStore, checkPassphrase } from './vault.js';
-import { summarize, safetyFlags, eA1c, weightChange, a1cDiscordance, hypoEpisodes, unionById, weightProgress, directTier, buildReportModel } from './core/metabolic.js';
+import { summarize, safetyFlags, eA1c, weightChange, a1cDiscordance, hypoEpisodes, unionById, weightProgress, directTier, buildReportModel, normalizeText, validateLab, validateProfile, validateDate, validateUsername } from './core/metabolic.js';
 const VERSION = '18.0.0';
 const BUILD = '2026.12-REMISSION';
 if (!globalThis.crypto?.subtle) {
@@ -2513,6 +2513,124 @@ window.P5 = P5;
       <button class="btn-ghost" style="width:100%;text-align:right" onclick="P5.openReport(14);Modal.close('settingsDialog')">📄 تقرير للطبيب</button>
       <button class="btn-ghost" style="width:100%;text-align:right" onclick="P5.selfCheck()">🩺 فحص جاهزية التطبيق</button><div id="selfCheckOut"></div>
       <div style="font-size:.65rem;color:#94a3b8;text-align:center">DiaCare v${VERSION} · ${BUILD}</div>`);
+  };
+}
+// ═══ PHASE 6 — تحصين: تحقق صارم · تاريخ التحليل · فشل الحفظ · سجل تتبع موثوق · تفسير التنبيهات ═══
+const P6 = {
+  failBanner(on) {
+    let b = document.getElementById('saveFailBanner');
+    if (!on) { if (b) b.hidden = true; return; }
+    if (!b) { b = document.createElement('div'); b.id = 'saveFailBanner'; b.setAttribute('role', 'alert'); b.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:9998;background:#7f1d1d;color:#fff;padding:.6rem 1rem;font-size:.78rem;font-weight:700;display:flex;gap:.5rem;align-items:center;justify-content:space-between;flex-wrap:wrap'; b.innerHTML = '<span>⚠️ تعذّر حفظ بياناتك على هذا الجهاز (مساحة ممتلئة أو وضع تصفح خاص). احفظ نسخة احتياطية الآن.</span><button style="background:#fff;color:#7f1d1d;border:none;border-radius:.375rem;padding:.3rem .7rem;font-weight:700;cursor:pointer" onclick="App.exportData()">حفظ نسخة</button>'; document.body.appendChild(b); }
+    b.hidden = false;
+  },
+  async verifyAudit() {
+    const out = document.getElementById('auditVerifyOut'); if (!out) return; out.textContent = '… جارٍ التحقق';
+    const r = await AuditLog.verify();
+    out.innerHTML = (r.bad === 0 && r.chainBreaks === 0)
+      ? `<span style="color:#059669;font-weight:700">✓ سليم:</span> ${r.checked} سجلاً موقّعاً من أصل ${r.total}، والتسلسل متصل.`
+      : `<span style="color:#dc2626;font-weight:700">✗ تنبيه:</span> ${r.bad} توقيعاً غير مطابق و${r.chainBreaks} كسراً في التسلسل من ${r.total} سجلاً.`;
+    out.insertAdjacentHTML('beforeend', '<div style="color:#94a3b8;font-size:.62rem;margin-top:.25rem">السجل للشفافية الشخصية، ويكشف التلف أو التعديل خارج التطبيق؛ وليس دليلاً قانونياً.</div>');
+  },
+};
+window.P6 = P6;
+
+{ // أنماط: طبقات z-index منظمة + تنبيهات عمودية
+  const st = document.createElement('style');
+  st.textContent = '.alert-banner{flex-direction:column;align-items:flex-start;gap:.25rem}.install-banner,#iosHint{z-index:48!important}#disclaimerFoot{font-size:.68rem;color:#64748b;text-align:center;line-height:1.7;padding:.5rem 1rem}';
+  document.head.appendChild(st);
+  // مصطلحات: «هدأة» بدل «عكس/Reversal» وفق إجماع ADA، وإملاء موحّد
+  const T = { ar: 'دعم الهدأة السكرية · مقاومة الإنسولين', en: 'Diabetes Remission Support · Insulin Resistance', fr: "Soutien à la rémission du diabète · Résistance à l'insuline", es: 'Apoyo a la remisión de la diabetes · Resistencia a la insulina' };
+  for (const k of Object.keys(T)) if (I18n.dict[k]) I18n.dict[k]['app.tagline'] = T[k];
+  I18n._cache = {}; I18n.applyAll();
+  document.querySelectorAll('h3,p,div,span').forEach(e => { if (!e.children.length && /T2 Reversal/.test(e.textContent)) e.textContent = e.textContent.replace('T2 Reversal', 'T2 Remission'); });
+  const f = document.createElement('div'); f.id = 'disclaimerFoot';
+  f.textContent = '⚠️ DiaCare أداة متابعة إرشادية وليست بديلاً عن طبيبك. لا تغيّر دواءك أو جرعتك دون استشارته. في الطوارئ اتصل بالإسعاف (123 في مصر).';
+  document.querySelector('#appShell main')?.appendChild(f);
+}
+
+// ── فشل الحفظ لا يمرّ صامتاً ──
+{
+  const _w = Storage._writeIDB.bind(Storage);
+  Storage._writeIDB = async v => { const ok = await _w(v); P6.failBanner(!ok); return ok; };
+  const _s = Storage.save.bind(Storage);
+  Storage.save = async d => { try { return await _s(d); } catch (e) { P6.failBanner(true); throw e; } };
+}
+
+// ── سجل التتبع: مفتاح التوقيع داخل البيانات المشفّرة، تسلسل متسق، وتحقق ──
+{
+  AuditLog._getKey = async function () {
+    if (!App.data) throw new Error('NO_DATA');
+    if (!App.data.auditKey) { App.data.auditKey = b64(crypto.getRandomValues(new Uint8Array(32))); App.data.auditKeyEpoch = Date.now(); try { localStorage.removeItem(this._chainKey); } catch {} }
+    return App.data.auditKey;
+  };
+  let q = Promise.resolve(); const _rec = AuditLog.record.bind(AuditLog);
+  AuditLog.record = (...a) => (q = q.then(() => _rec(...a)).catch(() => {}));
+  AuditLog.verify = async function () {
+    const log = App.data?.auditLog || [], ep = App.data?.auditKeyEpoch || 0; let bad = 0, checked = 0, chainBreaks = 0;
+    for (let i = 0; i < log.length; i++) {
+      const e = log[i]; if (i > 0 && e.prevHmac !== log[i - 1].hmac) chainBreaks++;
+      if (e.timestamp >= ep && App.data.auditKey) { const { hmac, ...rest } = e; checked++; if (await this._sign(rest) !== hmac) bad++; }
+    }
+    return { total: log.length, checked, bad, chainBreaks };
+  };
+  const _ao = AuditViewer.open.bind(AuditViewer);
+  AuditViewer.open = function () { _ao(); document.getElementById('auditContent')?.insertAdjacentHTML('afterbegin', '<button class="btn-ghost" style="width:100%;margin-bottom:.5rem" onclick="P6.verifyAudit()">🔏 تحقق من سلامة السجل</button><div id="auditVerifyOut" style="font-size:.75rem;margin-bottom:.5rem"></div>'); };
+}
+
+// ── تحقق صارم من المدخلات ──
+{
+  const _sn = Setup.next.bind(Setup);
+  Setup.next = function (step) {
+    if (step === 1) {
+      const g = id => parseFloat(document.getElementById(id).value);
+      const v = validateProfile({ name: document.getElementById('setupName').value, weight: g('setupWeight'), height: g('setupHeight'), age: g('setupAge'), waist: g('setupWaist'), diagYears: g('setupDiagYears') });
+      if (!v.ok) return ToastManager.show(v.reason, 'error');
+      document.getElementById('setupName').value = v.clean.name;
+    }
+    return _sn(step);
+  };
+  const _ac = Meal.addCustom.bind(Meal);
+  Meal.addCustom = function () {
+    const n = normalizeText(document.getElementById('customFoodName').value, 60), c = parseFloat(document.getElementById('customFoodCarbs').value);
+    if (n.length < 2) return ToastManager.show('اكتب اسم الطعام (حرفان على الأقل)', 'error');
+    if (!(c > 0 && c <= 300)) return ToastManager.show('الكربوهيدرات يجب أن تكون بين 1 و300 جم', 'error');
+    document.getElementById('customFoodName').value = n; return _ac();
+  };
+  // تحليل بتاريخه الحقيقي (مهم لحساب الهدأة) + نطاقات منطقية لكل تحليل
+  const _rl = App.renderLabs.bind(App);
+  App.renderLabs = function () {
+    _rl();
+    const grid = document.getElementById('labValue')?.parentElement;
+    if (grid && !document.getElementById('labDate')) { grid.insertAdjacentHTML('afterend', `<label style="display:block;font-size:.72rem;font-weight:700;margin:.5rem 0 .2rem">تاريخ التحليل الفعلي</label><input type="date" id="labDate" class="input-base" max="${new Date().toISOString().slice(0, 10)}">`); }
+    const labs = (this.data.labs || []).slice().sort((a, b) => b.timestamp - a.timestamp).slice(0, 20);
+    document.getElementById('labsHistory').innerHTML = labs.length ? labs.map(l => `<div style="display:flex;justify-content:space-between;padding:.5rem 0;border-bottom:1px solid #e2e8f0;font-size:.85rem"><span>${escape(l.type)} <span style="color:#94a3b8;font-size:.65rem">${fmtDate(l.timestamp)}</span></span><strong style="color:#0369a1">${l.value}</strong></div>`).join('') : '<div style="font-size:.75rem;color:#64748b;text-align:center">لا تحاليل</div>';
+  };
+  App.saveLab = function () {
+    const t = document.getElementById('labType').value, v = validateLab(t, parseFloat(document.getElementById('labValue').value));
+    if (!v.ok) return ToastManager.show(v.reason, 'error');
+    const dt = validateDate(document.getElementById('labDate')?.value); if (!dt.ok) return ToastManager.show(dt.reason, 'error');
+    (this.data.labs = this.data.labs || []).push({ id: uid(), type: t, value: v.value, timestamp: dt.ts });
+    this.save(); document.getElementById('labValue').value = ''; this.renderLabs(); ToastManager.show('✅ تم الحفظ', 'success');
+  };
+}
+
+// ── تفسير كل تنبيه: «لماذا ظهر؟» ──
+{
+  const _rsa = App.renderSafetyAlerts.bind(App);
+  App.renderSafetyAlerts = function () {
+    _rsa();
+    const d = this.data; if (!d?.profile) return;
+    const last = P4.latest(d), mins = last ? Math.round((Date.now() - last.t) / 60000) : null;
+    const wc = weightChange((d.measurements || []).filter(x => x.weight).map(x => ({ t: x.timestamp, w: x.weight })), 30);
+    document.querySelectorAll('#safetyAlertsContainer .alert-banner').forEach(el => {
+      const t = el.firstChild?.textContent || el.textContent; let why = null;
+      if (/هبوط شديد|هبوط —/.test(t) && last) why = `السبب: آخر قراءة ${last.v} mg/dL قبل ${mins} دقيقة (الحد: أقل من ${last.v < 54 ? 54 : 70}).`;
+      else if (t.includes('يُتوقع')) why = 'السبب: تقدير خطي من ميل آخر 15 دقيقة في قراءات CGM. تقريبي وقد يخطئ؛ تحقق بقياس فعلي.';
+      else if (t.includes('هبوط متكرر')) why = 'السبب: نوبتان أو أكثر خلال 7 أيام (القراءات المنخفضة المتتالية خلال 30 دقيقة تُحسب نوبة واحدة).';
+      else if (t.includes('فقدان وزن')) why = `السبب: ${wc && wc.pct <= -5 ? `انخفض وزنك ${Math.abs(wc.pct)}% خلال ${wc.days} يوماً` : 'سجّلتَ نظاماً مقيِّداً للكربوهيدرات'} مع دواء/أنسولين قد يسبب الهبوط.`;
+      else if (t.includes('الكيتونات') && last) why = `السبب: قراءة ${last.v} mg/dL (≥300) مع السكري النوع الأول.`;
+      if (why) el.insertAdjacentHTML('beforeend', `<div style="font-size:.68rem;font-weight:400;opacity:.92">${escape(why)}</div>`);
+    });
   };
 }
 
