@@ -135,3 +135,50 @@ export function buildReportModel(data, { days = 14, now = Date.now(), hideName =
     insulinDoses: (data.insulinDoses || []).filter(d => d.timestamp >= since).length,
   };
 }
+
+// ── المرحلة 6: التحقق من المدخلات وتوحيدها ──
+const AR_DIGITS = '٠١٢٣٤٥٦٧٨٩', FA_DIGITS = '۰۱۲۳۴۵۶۷۸۹';
+// توحيد النص: NFKC، أرقام عربية/فارسية → لاتينية، حذف محارف التحكم، دمج المسافات، قص الطول.
+export const normalizeText = (s, max = 60) => String(s ?? '').normalize('NFKC')
+  .replace(/[٠-٩]/g, d => AR_DIGITS.indexOf(d)).replace(/[۰-۹]/g, d => FA_DIGITS.indexOf(d))
+  .replace(/[\u0000-\u001F\u007F]/g, '').replace(/\s+/g, ' ').trim().slice(0, max);
+
+const LAB_RANGES = { hba1c: [3, 20, '%'], fbg: [20, 600, 'mg/dL'], insulin: [0.5, 500, 'µU/mL'], tg: [10, 5000, 'mg/dL'], creatinine: [0.1, 20, 'mg/dL'], chol: [50, 800, 'mg/dL'], ldl: [10, 600, 'mg/dL'], hdl: [5, 200, 'mg/dL'] };
+export function validateLab(type, v) {
+  const r = LAB_RANGES[type]; if (!r) return { ok: false, reason: 'نوع تحليل غير معروف.' };
+  const n = Number(v);
+  if (!Number.isFinite(n)) return { ok: false, reason: 'أدخل قيمة رقمية.' };
+  if (n < r[0] || n > r[1]) return { ok: false, reason: `القيمة خارج المعقول (${r[0]}–${r[1]} ${r[2]}). راجع الرقم.` };
+  return { ok: true, value: +n.toFixed(2) };
+}
+
+export function validateProfile({ name, weight, height, age, waist, diagYears }) {
+  const n = normalizeText(name, 60);
+  if (n.length < 2) return { ok: false, reason: 'الاسم قصير جداً.' };
+  const inR = (v, lo, hi) => Number.isFinite(v) && v >= lo && v <= hi;
+  if (!inR(weight, 20, 300)) return { ok: false, reason: 'الوزن يجب أن يكون بين 20 و300 كجم.' };
+  if (!inR(height, 80, 250)) return { ok: false, reason: 'الطول يجب أن يكون بين 80 و250 سم.' };
+  if (!inR(age, 1, 120)) return { ok: false, reason: 'العمر يجب أن يكون بين 1 و120.' };
+  if (waist != null && !Number.isNaN(waist) && !inR(waist, 40, 200)) return { ok: false, reason: 'الخصر يجب أن يكون بين 40 و200 سم.' };
+  const dy = Number.isFinite(diagYears) ? diagYears : 0;
+  if (!inR(dy, 0, 80) || dy > age) return { ok: false, reason: 'سنوات التشخيص غير منطقية بالنسبة للعمر.' };
+  return { ok: true, clean: { name: n } };
+}
+
+// تاريخ تحليل بصيغة YYYY-MM-DD: ليس مستقبلياً ولا أقدم من 10 سنوات. تاريخ اليوم = الآن. الفراغ = الآن.
+export function validateDate(str, now = Date.now()) {
+  if (!str) return { ok: true, ts: now };
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(str); if (!m) return { ok: false, reason: 'صيغة التاريخ غير صحيحة.' };
+  const [y, mo, d] = [+m[1], +m[2], +m[3]], dt = new Date(y, mo - 1, d, 12, 0, 0);
+  if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return { ok: false, reason: 'تاريخ غير موجود.' };
+  const t = new Date(now), same = t.getFullYear() === y && t.getMonth() === mo - 1 && t.getDate() === d;
+  if (same) return { ok: true, ts: now };
+  if (dt.getTime() > now) return { ok: false, reason: 'لا يمكن تسجيل تحليل بتاريخ مستقبلي.' };
+  if (dt.getTime() < now - 10 * 365 * 864e5) return { ok: false, reason: 'التاريخ قديم جداً (أكثر من 10 سنوات).' };
+  return { ok: true, ts: dt.getTime() };
+}
+
+export function validateUsername(s) {
+  const u = normalizeText(s, 30).toLowerCase();
+  return /^[a-z0-9_.-]{3,30}$/.test(u) ? { ok: true, value: u } : { ok: false, reason: 'اسم المستخدم: 3–30 حرفاً لاتينياً صغيراً أو أرقاماً أو (_ . -) بلا مسافات.' };
+}
